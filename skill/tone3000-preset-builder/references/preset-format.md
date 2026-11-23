@@ -41,7 +41,8 @@ T3KPreset {schemaVersion:int=1, name:string}
   Params [Param {id, value:double}...]       (optional; missing → defaults)
 ChainBlock {id:32-hex uuid, type:"nam"|"ir"|"insert", enabled, normalize, slimSize, inputGain,
             outputGain, mix, toneId:int, toneJson:string, activeModelId:int}
-  [Eq]  (optional, flat if absent)  [ModelCache] (optional embedded bytes; omitted → downloaded)
+  [Eq]  (optional, flat if absent)
+  [ModelCache] (offline model store: contains CachedModel {modelId:int, data:binary (marker 8)})
 ```
 Encoding: strings are UTF-8 + NUL; `var` values are `compressedInt(len) + marker + payload` with
 markers int=1(int32 LE) boolTrue=2 boolFalse=3 double=4(f64 LE) string=5 int64=6 binary=8.

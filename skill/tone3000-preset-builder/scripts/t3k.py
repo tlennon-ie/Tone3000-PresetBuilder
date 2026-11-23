@@ -26,6 +26,7 @@ Auth:
   Configure keys and OAuth at https://www.tone3000.com/settings
 """
 import argparse, base64, hashlib, json, os, platform, re, secrets, struct, sys, time, uuid, webbrowser, zipfile
+import xml.etree.ElementTree as ET
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -60,17 +61,115 @@ def load_stored_auth():
             pass
     return {}
 
+def sync_plugin_auth(verbose=False):
+    """
+    Sync OAuth token and user profile to TONE3000 plugin's ui-preferences.settings.
+    Ensures standalone app and DAW plugin open authenticated with native Bearer auth.
+    """
+    auth = load_stored_auth()
+    token = auth.get("access_token")
+    if not token:
+        if verbose:
+            print("No stored authentication found to sync to plugin.")
+        return False
+
+    if platform.system() == "Windows":
+        prefs_file = os.path.expandvars(r"%APPDATA%\TONE3000\ui-preferences.settings")
+    elif platform.system() == "Darwin":
+        prefs_file = os.path.expanduser("~/Library/Application Support/TONE3000/ui-preferences.settings")
+    else:
+        prefs_file = os.path.expanduser("~/.config/TONE3000/ui-preferences.settings")
+
+    os.makedirs(os.path.dirname(prefs_file), exist_ok=True)
+
+    token_dict = {
+        "access_token": token,
+        "refresh_token": auth.get("refresh_token") or "",
+        "expires_at": int(auth.get("expires_at", 0) * 1000) if auth.get("expires_at") else 0
+    }
+    user_dict = get_current_user(token)
+
+    try:
+        if os.path.exists(prefs_file):
+            tree = ET.parse(prefs_file)
+            root = tree.getroot()
+        else:
+            root = ET.Element("PROPERTIES")
+            tree = ET.ElementTree(root)
+
+        val_tokens = json.dumps(token_dict)
+        existing_t = None
+        for el in root.findall("VALUE"):
+            if el.get("name") == "t3k_tokens":
+                existing_t = el
+                break
+
+        if existing_t is not None:
+            existing_t.set("val", val_tokens)
+        else:
+            elem = ET.SubElement(root, "VALUE")
+            elem.set("name", "t3k_tokens")
+            elem.set("val", val_tokens)
+
+        if user_dict:
+            val_user = json.dumps(user_dict)
+            existing_u = None
+            for el in root.findall("VALUE"):
+                if el.get("name") == "t3k_cached_user":
+                    existing_u = el
+                    break
+            if existing_u is not None:
+                existing_u.set("val", val_user)
+            else:
+                elem = ET.SubElement(root, "VALUE")
+                elem.set("name", "t3k_cached_user")
+                elem.set("val", val_user)
+
+        ET.indent(tree, space="  ")
+        tree.write(prefs_file, encoding="utf-8", xml_declaration=True)
+        if verbose:
+            uname = f"@{user_dict.get('username')}" if user_dict else "authenticated session"
+            print(f"Synced {uname} credentials to TONE3000 plugin ({prefs_file}).")
+        return True
+    except Exception as e:
+        if verbose:
+            print(f"Warning: could not sync auth to plugin preferences: {e}")
+        return False
+
 def save_stored_auth(auth_data):
     path = auth_file_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(auth_data, f, indent=2)
+        sync_plugin_auth(verbose=False)
     except Exception as e:
         sys.stderr.write(f"Warning: could not save auth tokens to {path}: {e}\n")
 
 def clear_stored_auth():
     path = auth_file_path()
+    # Also clean up plugin ui-preferences if present
+    if platform.system() == "Windows":
+        prefs_file = os.path.expandvars(r"%APPDATA%\TONE3000\ui-preferences.settings")
+    elif platform.system() == "Darwin":
+        prefs_file = os.path.expanduser("~/Library/Application Support/TONE3000/ui-preferences.settings")
+    else:
+        prefs_file = os.path.expanduser("~/.config/TONE3000/ui-preferences.settings")
+    if os.path.exists(prefs_file):
+        try:
+            tree = ET.parse(prefs_file)
+            root = tree.getroot()
+            modified = False
+            for el in list(root.findall("VALUE")):
+                if el.get("name") in ("t3k_tokens", "t3k_cached_user"):
+                    root.remove(el)
+                    modified = True
+            if modified:
+                ET.indent(tree, space="  ")
+                tree.write(prefs_file, encoding="utf-8", xml_declaration=True)
+        except Exception:
+            pass
+
     if os.path.isfile(path):
         try:
             os.remove(path)
@@ -1022,13 +1121,17 @@ def v_dbl(v):
 def v_bool(v):
     return cint(1) + (b"\x02" if v else b"\x03")
 
+def v_bin(data):
+    """Serialize raw bytes as a JUCE binary var (varMarker_Binary = 8)."""
+    return cint(len(data) + 1) + b"\x08" + bytes(data)
+
 def v_str(s):
     u = s.encode("utf-8") + b"\0"
     return cint(len(u) + 1) + b"\x05" + u
 
 def node(type_name, props, children):
     out = jstr(type_name) + cint(len(props))
-    for name, val in props:
+    for name, val in (props.items() if isinstance(props, dict) else props):
         out += jstr(name)
         if isinstance(val, bool):
             out += v_bool(val)
@@ -1036,11 +1139,13 @@ def node(type_name, props, children):
             out += v_int(val)
         elif isinstance(val, float):
             out += v_dbl(val)
+        elif isinstance(val, (bytes, bytearray)):
+            out += v_bin(val)
         else:
             out += v_str(str(val))
     out += cint(len(children))
     for c in children:
-        out += c
+        out += c if isinstance(c, (bytes, bytearray)) else node(c["type"], c["props"], c["children"])
     return out
 
 # ----------------------------------------------------------------------------
@@ -1085,7 +1190,9 @@ class Reader:
             return payload.rstrip(b"\0").decode("utf-8")
         if m == 6:
             return struct.unpack("<q", payload)[0]
-        return f"<binary {len(payload)} bytes>"
+        if m == 8:
+            return payload  # Raw binary bytes (e.g. CachedModel data)
+        return payload
     def node(self):
         t = self.jstr()
         props = {}
@@ -1108,7 +1215,72 @@ DEFAULT_PARAMS = {  # denormalized units, same as the plugin's own Params block
     "outputBalance": 0.5, "spreadEnabled": 0.0, "alignEnabled": 0.0,
 }
 
-def resolve_block(spec):
+def get_local_models_dir():
+    if platform.system() == "Windows":
+        base = os.path.expandvars(r"%APPDATA%\TONE3000\LocalModels")
+    elif platform.system() == "Darwin":
+        base = os.path.expanduser("~/Library/Application Support/TONE3000/LocalModels")
+    else:
+        base = os.path.expanduser("~/.config/TONE3000/LocalModels")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+_model_cache = {}
+
+def get_model_bytes(model_url, model_id=None, name=None):
+    if not model_url:
+        return None
+    
+    if model_id and model_id in _model_cache:
+        return _model_cache[model_id]
+
+    disk_dir = get_local_models_dir()
+    url_fn = model_url.rstrip("/").split("/")[-1]
+    safe_fn = f"m_{model_id}_{url_fn}" if model_id else url_fn
+    disk_path = os.path.join(disk_dir, safe_fn)
+
+    if os.path.isfile(disk_path) and os.path.getsize(disk_path) > 100:
+        try:
+            with open(disk_path, "rb") as f:
+                data = f.read()
+                if model_id:
+                    _model_cache[model_id] = data
+                return data
+        except Exception:
+            pass
+
+    token = get_active_token()
+    hdr = {
+        "User-Agent": "Tone3000-PresetBuilder/2.0",
+        "Accept": "*/*",
+    }
+    if token:
+        hdr["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(model_url, headers=hdr)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+                if len(data) > 100:
+                    try:
+                        with open(disk_path, "wb") as f:
+                            f.write(data)
+                    except Exception:
+                        pass
+                    if model_id:
+                        _model_cache[model_id] = data
+                    return data
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+        except Exception:
+            break
+    return None
+
+def resolve_block(spec, embed_model=True):
     t, ms = tone_bundle(int(spec["tone"]))
     m = pick_model(ms, spec.get("model"))
     gear = t.get("gear")
@@ -1116,6 +1288,11 @@ def resolve_block(spec):
     mix = float(spec.get("mix", DEFAULT_MIX.get(gear, 1.0)))
     out = float(spec.get("outGain", LEVEL.get(gear, 0.5)))
     inp = float(spec.get("inGain", 0.5))
+
+    model_data = None
+    if embed_model and m and m.get("model_url"):
+        model_data = get_model_bytes(m["model_url"], m.get("id"), m.get("name"))
+
     return {
         "id": uuid.uuid4().hex,
         "type": "ir" if fmt == "ir" else "nam",
@@ -1124,6 +1301,7 @@ def resolve_block(spec):
         "title": t["title"],
         "modelId": m["id"],
         "modelName": m["name"],
+        "modelData": model_data,
         "json": json.dumps(tone_json(t, ms), separators=(",", ":"), ensure_ascii=False),
         "mix": mix,
         "out": out,
@@ -1133,6 +1311,10 @@ def resolve_block(spec):
     }
 
 def block_node(b):
+    children = []
+    if b.get("modelData"):
+        cached_model = node("CachedModel", [("modelId", b["modelId"]), ("data", b["modelData"])], [])
+        children.append(node("ModelCache", [], [cached_model]))
     return node(
         "ChainBlock",
         [
@@ -1140,7 +1322,7 @@ def block_node(b):
             ("slimSize", b["slim"]), ("inputGain", b["in"]), ("outputGain", b["out"]), ("mix", b["mix"]),
             ("toneId", b["toneId"]), ("toneJson", b["json"]), ("activeModelId", b["modelId"]),
         ],
-        [],
+        children,
     )
 
 def preset_bytes(name, left, right, stereo, branch_after_id, params):
@@ -1159,9 +1341,9 @@ def build_recipe(r, out_dir, copy_to=None, mono=True, stereo=True, named=False):
     written = []
     left = [resolve_block(s) for s in r["chain"]]
     variants = []
-    if mono:
-        variants.append((r["name"], left, [], False, None))
     st = r.get("stereo")
+    if mono or not st:
+        variants.append((r["name"], left, [], False, None))
     if stereo and st:
         left2 = [resolve_block(s) for s in r["chain"]]
         right = [resolve_block(s) for s in st.get("right", [])]
@@ -1199,6 +1381,98 @@ def presets_dir():
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, "TONE3000", "Presets")
+
+def hydrate_preset(path, verbose=False):
+    """
+    Ensure a .t3kpreset embeds ModelCache for all active models.
+    Returns (success, message_or_size).
+    """
+    try:
+        with open(path, "rb") as f:
+            b = f.read()
+    except Exception as e:
+        return False, f"Could not read file: {e}"
+
+    if b[:4] != b"T3KB":
+        return False, "Not a .t3kpreset (bad magic)"
+
+    r = Reader(b[4:])
+    tree = r.node()
+
+    modified = False
+
+    def process_node(nd):
+        nonlocal modified
+        t = nd["type"]
+        props = nd["props"]
+        kids = nd["children"]
+
+        if t == "ChainBlock" and props.get("type") != "insert":
+            has_cache = any(k["type"] == "ModelCache" for k in kids)
+            if not has_cache:
+                active_id = props.get("activeModelId")
+                tj_str = props.get("toneJson")
+                if active_id and tj_str:
+                    try:
+                        tj = json.loads(tj_str) if isinstance(tj_str, str) else tj_str
+                        model_obj = next((m for m in tj.get("models", []) if m.get("id") == active_id), None)
+                        if model_obj and model_obj.get("model_url"):
+                            data = get_model_bytes(model_obj["model_url"], active_id, model_obj.get("name"))
+                            if data:
+                                cm = node("CachedModel", [("modelId", active_id), ("data", data)], [])
+                                mc = node("ModelCache", [], [cm])
+                                new_kids = [mc] + [k for k in kids if k["type"] != "ModelCache"]
+                                modified = True
+                                return node(t, props, [process_node(k) if isinstance(k, dict) else k for k in new_kids])
+                    except Exception as e:
+                        if verbose:
+                            print(f"Hydration warning for block {props.get('id')}: {e}")
+        return node(t, props, [process_node(k) if isinstance(k, dict) else k for k in kids])
+
+    hydrated_bytes = b"T3KB" + process_node(tree)
+    if modified:
+        with open(path, "wb") as f:
+            f.write(hydrated_bytes)
+        return True, len(hydrated_bytes)
+    return False, "Already self-contained"
+
+def hydrate_command(target="all", custom_dir=None):
+    sync_plugin_auth(verbose=True)
+    target_dir = custom_dir or presets_dir()
+    files = []
+
+    if os.path.isfile(target):
+        files = [os.path.abspath(target)]
+    elif os.path.isdir(target):
+        files = [os.path.join(os.path.abspath(target), f) for f in sorted(os.listdir(target)) if f.endswith(".t3kpreset")]
+    elif target == "templates":
+        skill_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "presets"))
+        for root, _, fns in os.walk(skill_dir):
+            for fn in sorted(fns):
+                if fn.endswith(".t3kpreset"):
+                    files.append(os.path.join(root, fn))
+    else:  # "all" or "presets"
+        if os.path.isdir(target_dir):
+            files = [os.path.join(target_dir, f) for f in sorted(os.listdir(target_dir)) if f.endswith(".t3kpreset")]
+
+    if not files:
+        print(f"No .t3kpreset files found for target '{target}'.")
+        return
+
+    print(f"Hydrating {len(files)} preset(s) with ModelCache for 100% offline playback...")
+    hydrated_cnt, cached_cnt, notice_cnt = 0, 0, 0
+    for idx, fpath in enumerate(files):
+        fname = os.path.basename(fpath)
+        ok, res = hydrate_preset(fpath)
+        if ok:
+            hydrated_cnt += 1
+            print(f"  [{idx+1}/{len(files)}] Hydrated {fname} ({res // 1024} KB)")
+        elif res == "Already self-contained":
+            cached_cnt += 1
+        else:
+            notice_cnt += 1
+            print(f"  [{idx+1}/{len(files)}] Notice {fname}: {res}")
+    print(f"DONE — {hydrated_cnt} newly hydrated, {cached_cnt} already self-contained, {notice_cnt} notices.")
 
 def install_templates(category, out_dir, source_dir=None):
     src_root = source_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "presets")
@@ -1242,8 +1516,11 @@ def install_templates(category, out_dir, source_dir=None):
                 except Exception as e:
                     print(f"Failed to download {fn}: {e}")
                     continue
+            if dst.endswith(".t3kpreset"):
+                hydrate_preset(dst)
             installed.append(dst)
             print(f"installed [{cat}]  {fn}")
+    sync_plugin_auth(verbose=True)
     print(f"DONE — {len(installed)} template preset(s) installed to {out_dir}")
     return installed
 
@@ -1295,7 +1572,16 @@ def verify(path, quiet=False):
                 m = next((x for x in models if x["id"] == p["activeModelId"]), None)
                 if not m or not m.get("model_url"):
                     problems.append(f"{tj.get('title')}: activeModelId not in models[]")
-                blocks.append((lane["type"], tj.get("title"), m["name"] if m else "?", m["model_url"] if m else "?"))
+                cached_model = next((c for c in blk.get("children", []) if c["type"] == "ModelCache"), None)
+                cache_status = ""
+                if cached_model and cached_model.get("children"):
+                    cm = cached_model["children"][0]
+                    d = cm["props"].get("data")
+                    sz = len(d) // 1024 if isinstance(d, (bytes, bytearray)) else 0
+                    cache_status = f" [cached {sz} KB]"
+                else:
+                    cache_status = " [network only]"
+                blocks.append((lane["type"], tj.get("title"), m["name"] if m else "?", (m["model_url"] if m else "?") + cache_status))
             except Exception as e:
                 problems.append(f"block {p.get('id')}: {e}")
     if not quiet:
@@ -1450,6 +1736,7 @@ def main():
 
     sub.add_parser("logout", help="clear locally stored authentication tokens")
     sub.add_parser("whoami", help="show authenticated user information")
+    sub.add_parser("sync-auth", help="sync OAuth credentials to TONE3000 plugin ui-preferences")
 
     # Preferences command
     pr = sub.add_parser("prefs", help="view, configure, or sync user tone & gear preferences")
@@ -1504,6 +1791,10 @@ def main():
     it.add_argument("--out")
     it.add_argument("--source", help="folder containing standard/ and di-reamp/ subfolders")
 
+    hd = sub.add_parser("hydrate", help="embed ModelCache into existing .t3kpreset files for offline playback")
+    hd.add_argument("target", nargs="?", default="all", help="target: 'all', 'presets', 'templates', or path to file/folder")
+    hd.add_argument("--dir", help="custom folder of presets to hydrate")
+
     ps = sub.add_parser("package-skill", help="package the skill into a Claude-compliant zip archive")
     ps.add_argument("--out", help="destination zip path (default: tone3000-preset-builder.zip at project root)")
 
@@ -1518,6 +1809,8 @@ def main():
             print("Successfully logged out. Stored tokens cleared.")
         else:
             print("No stored tokens found.")
+    elif a.cmd == "sync-auth":
+        sync_plugin_auth(verbose=True)
     elif a.cmd == "whoami":
         token = get_active_token()
         if not token:
@@ -1672,6 +1965,8 @@ def main():
         print("OK" if n and not probs else "FAILED")
     elif a.cmd == "install-templates":
         install_templates(a.category, a.out, a.source)
+    elif a.cmd == "hydrate":
+        hydrate_command(target=a.target, custom_dir=a.dir)
     elif a.cmd == "package-skill":
         package_skill(a.out)
     elif a.cmd == "list":
